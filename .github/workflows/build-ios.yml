@@ -11,7 +11,7 @@ on:
 jobs:
   build:
     runs-on: macos-14
-    timeout-minutes: 180
+    timeout-minutes: 330
 
     env:
       TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -213,7 +213,7 @@ jobs:
             --configurationPath=build-system/appstore-configuration.json \
             --codesigningInformationPath=build-system/fake-codesigning \
             --buildNumber=${{ github.run_number }} \
-            --configuration=debug_arm64
+            --configuration=release_arm64
 
           echo ""
           echo "=== Disk cache size ==="
@@ -232,6 +232,14 @@ jobs:
           # Also search with symlink following as fallback
           find -L telegram-ios-build -name "*.ipa" -exec cp {} artifacts/ \; 2>/dev/null || true
 
+          # Release builds emit dSYM bundles next to the IPA (--apple_generate_dsym).
+          # Keep them so crash logs from optimised binaries can be symbolicated.
+          mkdir -p artifacts-dsyms
+          for d in telegram-ios-build/bazel-bin/Telegram/*.dSYM; do
+            [ -e "$d" ] && cp -R "$d" artifacts-dsyms/ || true
+          done
+          echo "dSYMs found: $(ls -d artifacts-dsyms/*.dSYM 2>/dev/null | wc -l)"
+
           echo ""
           echo "Artifacts found:"
           ls -la artifacts/ 2>/dev/null || echo "No artifacts found"
@@ -244,3 +252,12 @@ jobs:
           path: artifacts/
           retention-days: 30
           if-no-files-found: warn
+
+      - name: Upload dSYM artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: translategram-ios-${{ github.run_number }}-dsyms
+          path: artifacts-dsyms/
+          retention-days: 30
+          if-no-files-found: ignore
