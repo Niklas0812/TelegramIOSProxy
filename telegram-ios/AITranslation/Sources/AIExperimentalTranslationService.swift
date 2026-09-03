@@ -14,14 +14,18 @@ public final class AIExperimentalTranslationService: ExperimentalInternalTransla
         fromLang: String,
         toLang: String
     ) -> Signal<[AnyHashable: String]?, NoError> {
-        // Return a never-completing signal. This keeps Telegram's pipeline "pending"
-        // forever — it never emits a value, so _internal_translateMessagesByPeerId
-        // never stores TranslationMessageAttribute. Our catch-up handles all translations.
-        // Returning .single([:]) was WRONG — Telegram fell through to store the original
-        // text as "translation", poisoning every message with German-as-English attributes.
-        return Signal { _ in
-            return ActionDisposable(action: {})
-        }
+        // Telegram's own pipeline (ChatHistoryListNode → translateMessageIds) re-queues every
+        // visible message that has no matching TranslationMessageAttribute about once per
+        // second. We never translate here — AIBackgroundTranslationObserver stores the
+        // attribute itself — so answer with an immediate failure: `nil` makes
+        // _internal_translateMessagesByPeerId return .fail(.generic), which
+        // translateMessageIds() swallows, and nothing is stored.
+        //
+        // Returning `.single([:])` or the input texts was WRONG — Telegram then stored the
+        // original text as its own "translation" (German shown as English). A never-
+        // completing Signal (the previous approach) avoided that but leaked one subscriber
+        // per batch for the lifetime of the process.
+        return .single(nil)
     }
 }
 

@@ -276,8 +276,27 @@ else
     echo "    Done."
 fi
 
-# 23. Apply any additional .patch files
-echo "  [24/24] Applying additional patch files..."
+# 24. Translate EDITED messages (ChatControllerLoadDisplayNode.swift)
+echo "  [24/26] Patching edited-message translation..."
+if grep -q "AI Translation: translate edited message" "$LOAD_DISPLAY_NODE" 2>/dev/null; then
+    echo "    Already patched, skipping."
+else
+    python3 "${SCRIPT_DIR}/patch_edit_message.py" "$LOAD_DISPLAY_NODE"
+    echo "    Done."
+fi
+
+# 25. Keep TranslationMessageAttribute when the server echoes an outgoing edit
+echo "  [25/26] Patching AccountStateManagementUtils.swift for edit replay..."
+STATE_UTILS="${TARGET_DIR}/submodules/TelegramCore/Sources/State/AccountStateManagementUtils.swift"
+if grep -q "AI Translation: preserve translation attribute on outgoing edits" "$STATE_UTILS" 2>/dev/null; then
+    echo "    Already patched, skipping."
+else
+    python3 "${SCRIPT_DIR}/patch_edit_replay.py" "$STATE_UTILS"
+    echo "    Done."
+fi
+
+# 26. Apply any additional .patch files
+echo "  [26/26] Applying additional patch files..."
 PATCH_COUNT=0
 for patch_file in "${PATCHES_DIR}"/*.patch; do
     [ -f "$patch_file" ] || continue

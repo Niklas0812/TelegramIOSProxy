@@ -4,6 +4,75 @@ import TelegramCore
 import Postbox
 import AccountContext
 
+// MARK: - Thread-safe containers
+
+/// Lock-guarded Set. The observer's bookkeeping is touched from the main thread, from
+/// inside Postbox transactions (Postbox queue) and from the chat-list / bubble layout
+/// threads (patch_chat_list_strings.py, patch_text_bubble.py, patch_chat_history_list_node.py),
+/// so plain Swift collections are not safe here.
+public final class AISyncSet<Element: Hashable> {
+    private var storage = Set<Element>()
+    private let lock = NSLock()
+
+    public init() {}
+
+    public func contains(_ element: Element) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return storage.contains(element)
+    }
+
+    public func insert(_ element: Element) {
+        lock.lock(); defer { lock.unlock() }
+        storage.insert(element)
+    }
+
+    /// Atomic test-and-set: true only if the element was not present before.
+    public func insertIfAbsent(_ element: Element) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return storage.insert(element).inserted
+    }
+
+    public func remove(_ element: Element) {
+        lock.lock(); defer { lock.unlock() }
+        storage.remove(element)
+    }
+
+    public func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        storage.removeAll()
+    }
+}
+
+/// Lock-guarded Dictionary (see AISyncSet).
+public final class AISyncDictionary<Key: Hashable, Value> {
+    private var storage: [Key: Value] = [:]
+    private let lock = NSLock()
+
+    public init() {}
+
+    public subscript(key: Key) -> Value? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return storage[key]
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            storage[key] = newValue
+        }
+    }
+
+    @discardableResult
+    public func removeValue(forKey key: Key) -> Value? {
+        lock.lock(); defer { lock.unlock() }
+        return storage.removeValue(forKey: key)
+    }
+
+    public func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        storage.removeAll()
+    }
+}
+
 /// Observes incoming messages at the data layer and pre-translates them
 /// so translations are available before the user opens the chat.
 ///
@@ -28,17 +97,20 @@ public final class AIBackgroundTranslationObserver {
     }
 
     /// Track message IDs currently being translated to prevent duplicate requests
-    private static var inFlightMessageIds = Set<MessageId>()
+    private static let inFlightMessageIds = AISyncSet<MessageId>()
     /// Track per-peer catch-up to prevent duplicate translateMessages calls
-    private static var catchUpInProgress = Set<PeerId>()
+    private static let catchUpInProgress = AISyncSet<PeerId>()
+    /// Messages whose stored translation equals their original text and have already been
+    /// re-checked once this session (see `translateMessages`).
+    private static let identicalTranslationChecked = AISyncSet<MessageId>()
 
     /// Cache of known bot chat peer IDs — checked by display-layer patches to skip animation/translation
-    public static var botChatIds = Set<Int64>()
+    public static let botChatIds = AISyncSet<Int64>()
 
     /// Pending caption originals: "chatId_germanText" → originalEnglish
     /// Used as safety net to prevent redundant API calls when TranslationMessageAttribute
     /// gets stripped during the media send pipeline.
-    public static var pendingCaptionOriginals: [String: String] = [:]
+    public static let pendingCaptionOriginals = AISyncDictionary<String, String>()
 
     /// Cache of translated quick reply template messages.
     /// Key: template MessageId (from Postbox).
@@ -53,11 +125,11 @@ public final class AIBackgroundTranslationObserver {
     /// We use a separate dict instead of attaching TranslationMessageAttribute directly to
     /// the template messages in Postbox, because shortcut sync from the server may wipe
     /// locally-attached attributes.
-    public static var quickReplyTranslations: [MessageId: String] = [:]
+    public static let quickReplyTranslations = AISyncDictionary<MessageId, String>()
 
     /// Set of shortcut IDs whose messages are currently being translated, to prevent
     /// duplicate work when the scanner runs again while a previous scan is still in flight.
-    private static var quickReplyInFlight = Set<Int32>()
+    private static let quickReplyInFlight = AISyncSet<Int32>()
 
     /// Call when an authorized account is available. Handles account switches
     /// by tearing down the old observer and creating a new one for the new account.
@@ -73,6 +145,7 @@ public final class AIBackgroundTranslationObserver {
             shared = nil
             inFlightMessageIds.removeAll()
             catchUpInProgress.removeAll()
+            identicalTranslationChecked.removeAll()
         }
 
         // Create new observer for new account
@@ -81,7 +154,15 @@ public final class AIBackgroundTranslationObserver {
 
         // Register the callback from AccountStateManager for ALL incoming messages.
         // This bypasses notificationMessages filtering (muted chats, etc.).
-        aiNewIncomingMessagesCallback = { messageIds in
+        //
+        // The callback is a TelegramCore global and is fired by the state manager of EVERY
+        // logged-in account. Only ids that belong to the active account may be resolved in
+        // the active account's Postbox — the same (peer, id) numbers exist in the other
+        // accounts and would translate the wrong message.
+        aiNewIncomingMessagesCallback = { accountPeerId, messageIds in
+            guard let active = Self.storedContext, active.account.peerId == accountPeerId else {
+                return
+            }
             Self.translateMessageIds(messageIds)
         }
 
@@ -240,11 +321,10 @@ public final class AIBackgroundTranslationObserver {
     public static func translateMessages(peerId: PeerId, context: AccountContext) {
         guard AITranslationSettings.enabled, AITranslationSettings.autoTranslateIncoming else { return }
 
-        // Prevent duplicate catch-up for the same chat
-        guard !catchUpInProgress.contains(peerId) else {
+        // Prevent duplicate catch-up for the same chat (atomic test-and-set)
+        guard catchUpInProgress.insertIfAbsent(peerId) else {
             return
         }
-        catchUpInProgress.insert(peerId)
 
         let _ = (context.account.postbox.transaction { transaction -> [(MessageId, String, Int32)] in
             var toTranslate: [(MessageId, String, Int32)] = []
@@ -265,8 +345,18 @@ public final class AIBackgroundTranslationObserver {
                 // Capped at 30 messages (covers visible screen area) to limit API cost
                 if !message.text.isEmpty {
                     let existingAttr = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute
-                    // Translate if: no attribute, OR attribute text matches original (poisoned by empty pipeline)
-                    if existingAttr == nil || existingAttr?.text == message.text {
+                    let needsTranslation: Bool
+                    if let existingAttr = existingAttr {
+                        // A stored translation identical to the original text is either an
+                        // untranslatable message ("Ok", a URL, an amount) or a leftover of the
+                        // old empty-pipeline poisoning. Re-check it ONCE per session — doing it
+                        // on every chat open re-requested the same texts forever.
+                        needsTranslation = existingAttr.text == message.text
+                            && Self.identicalTranslationChecked.insertIfAbsent(message.id)
+                    } else {
+                        needsTranslation = true
+                    }
+                    if needsTranslation {
                         // Check pending captions cache — use cached English instead of API call
                         let cacheKey = "\(peerIdInt)_\(message.text)"
                         if let cachedOriginal = Self.pendingCaptionOriginals[cacheKey] {
@@ -297,7 +387,6 @@ public final class AIBackgroundTranslationObserver {
                 Self.catchUpInProgress.remove(peerId)
                 return
             }
-
 
             // Mark all as in-flight
             for (msgId, _, _) in toTranslate {
@@ -342,8 +431,7 @@ public final class AIBackgroundTranslationObserver {
             for item in list.items {
                 guard let shortcutId = item.id else { continue }
                 // Skip if already scanning this shortcut
-                if Self.quickReplyInFlight.contains(shortcutId) { continue }
-                Self.quickReplyInFlight.insert(shortcutId)
+                guard Self.quickReplyInFlight.insertIfAbsent(shortcutId) else { continue }
 
                 let _ = (context.account.viewTracker.quickReplyMessagesViewForLocation(quickReplyId: shortcutId)
                 |> take(1)
@@ -369,8 +457,7 @@ public final class AIBackgroundTranslationObserver {
             guard !msg.text.isEmpty else { continue }
             // Skip already-cached and already-in-flight messages
             if Self.quickReplyTranslations[msg.id] != nil { continue }
-            if Self.inFlightMessageIds.contains(msg.id) { continue }
-            Self.inFlightMessageIds.insert(msg.id)
+            guard Self.inFlightMessageIds.insertIfAbsent(msg.id) else { continue }
             toTranslate.append((msg.id, msg.text))
         }
 
@@ -449,10 +536,9 @@ public final class AIBackgroundTranslationObserver {
                     guard message.author?.id != accountPeerId,
                           message.timestamp >= minTs,
                           !message.text.isEmpty,
-                          !message.attributes.contains(where: { $0 is TranslationMessageAttribute }),
-                          !Self.inFlightMessageIds.contains(message.id)
+                          !message.attributes.contains(where: { $0 is TranslationMessageAttribute })
                     else { continue }
-                    Self.inFlightMessageIds.insert(message.id)
+                    guard Self.inFlightMessageIds.insertIfAbsent(message.id) else { continue }
                     toTranslate.append((message.id, message.text, message.id.peerId))
                 }
                 guard !toTranslate.isEmpty else { continue }
@@ -475,12 +561,11 @@ public final class AIBackgroundTranslationObserver {
     /// Translate an audio transcription and store the result as TranslationMessageAttribute.
     /// Called from ChatMessageInteractiveFileNode when a transcription is displayed without translation.
     /// Deduplication via inFlightMessageIds prevents duplicate calls on re-render.
+    /// Safe to call from any thread (layout happens on a background queue).
     public static func translateTranscription(messageId: MessageId, text: String, peerId: PeerId, context: AccountContext) {
         guard AITranslationSettings.enabled, AITranslationSettings.autoTranslateIncoming else { return }
-        guard !inFlightMessageIds.contains(messageId) else { return }
         guard !botChatIds.contains(peerId.id._internalGetInt64Value()) else { return }
-
-        inFlightMessageIds.insert(messageId)
+        guard inFlightMessageIds.insertIfAbsent(messageId) else { return }
 
         let _ = (AITranslationService.shared.translateIncomingStrict(
             text: text, chatId: peerId, context: []
