@@ -295,8 +295,18 @@ else
     echo "    Done."
 fi
 
-# 26. Apply any additional .patch files
-echo "  [26/26] Applying additional patch files..."
+# 26. Translated preview in the chat-list entity path (fixes the "/" quick-reply list)
+echo "  [26/27] Patching ChatListItem.swift for translated previews..."
+CHAT_LIST_ITEM="${TARGET_DIR}/submodules/ChatListUI/Sources/Node/ChatListItem.swift"
+if grep -q "AI Translation: use the translated preview in the entity path" "$CHAT_LIST_ITEM" 2>/dev/null; then
+    echo "    Already patched, skipping."
+else
+    python3 "${SCRIPT_DIR}/patch_chat_list_item_translation.py" "$CHAT_LIST_ITEM"
+    echo "    Done."
+fi
+
+# 27. Apply any additional .patch files
+echo "  [27/27] Applying additional patch files..."
 PATCH_COUNT=0
 for patch_file in "${PATCHES_DIR}"/*.patch; do
     [ -f "$patch_file" ] || continue
