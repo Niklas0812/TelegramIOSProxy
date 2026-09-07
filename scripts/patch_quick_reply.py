@@ -5,31 +5,38 @@ Telegram Premium's Quick Reply feature calls `sendMessageShortcut()` which sends
 via the server API directly (messages.sendQuickReplyMessages), bypassing all local
 translation patches.
 
-In our setup, quick reply templates are stored in GERMAN on the account. The user
-sees English in the "/" dropdown (via the `quickReplyTranslations` cache populated
-by `AIBackgroundTranslationObserver.translateQuickReplyTemplates()`). When a template
-is sent, we now want it to go through the SAME outgoing translation pipeline as a
-regular typed message: the cached ENGLISH text is fed into `AIOutgoingMessageQueue`,
-which calls `translateOutgoingStrict()` (EN→DE, claim-checked). The resulting fresh
-German is sent to the recipient; locally we attach a `TranslationMessageAttribute`
-carrying the English so the sent bubble renders in English.
+Quick reply templates are authored in GERMAN on the account, i.e. already in the
+recipient's language. They are therefore sent **VERBATIM** — this path makes no
+/translate call at all:
 
-This fixes two problems at once:
-  1. Templates now go through the outgoing pipeline (claim check applies, fresh
-     translation every send, consistent with typed-text behavior).
-  2. Media+caption templates no longer pop "Translation failed" — the caption
-     is translated inside the queue's sendAction and sent as one message with the
-     photo's media reference preserved.
+  - the recipient gets the template exactly as written, including its formatting;
+  - the operator still reads English, because the English produced by
+    `AIBackgroundTranslationObserver.translateQuickReplyTemplates()` is attached to
+    the sent message as a `TranslationMessageAttribute`, so the local bubble (and
+    the chat-list preview) render in English;
+  - the "/" dropdown shows the same cached English.
+
+History: until build 129 this path fed the cached ENGLISH into
+`AIOutgoingMessageQueue` and translated it back EN->DE on every send. That round
+trip regenerated the German instead of reproducing it — the outgoing prompt writes
+in lowercase teen-texting style, so "Ich schicke dir dein Fake Check ..." went out
+as "ich schick dir deinen fake check ...", and "Freunde und Familie" came back as
+English "friends and family". Sending verbatim removes the round trip entirely.
+
+Ordering: templates still go through `AIOutgoingMessageQueue.enqueueReady()` (which
+skips translation but keeps the per-peer FIFO), so a template cannot overtake an
+earlier typed message that is still waiting on its translation.
+
+Claim guard: because this path no longer calls /translate, the pre-flight /claim
+call is now the ONLY claim check here, so it BLOCKS instead of being
+fire-and-forget. `applyClaimGuard()` returns .allowed for bot chats and peer
+777000, and .networkError (fail-open) when the backend is unreachable.
 
 Paths:
-  - Text-only template with cached English  → AIOutgoingMessageQueue.enqueue
-  - Picture+caption template with cached English → AIOutgoingMessageQueue.enqueue,
-    sendAction attaches mediaReference
-  - Media-only template (empty text)        → direct enqueueMessages (nothing to translate)
-  - Cache miss (scan not done yet)          → direct enqueueMessages (German as-is)
-
-Translation-disabled / bot chat / non-whitelisted chat: passes through to the
-original sendMessageShortcut() API unchanged.
+  - Text template (with or without media) -> verbatim enqueue + English attribute
+  - Media-only template (empty text)      -> verbatim enqueue, no attribute
+  - Translation off / bot chat / non-whitelisted chat / empty view
+                                          -> native sendMessageShortcut() (also verbatim)
 """
 import sys
 
@@ -46,107 +53,115 @@ def patch_quick_reply(filepath: str) -> None:
 
     if old_code not in content:
         print("FATAL: Could not find sendMessageShortcut call in ChatControllerLoadDisplayNode.swift")
-        print("Quick reply translation will NOT work.")
+        print("Quick reply handling will NOT be installed.")
         sys.exit(1)
 
     new_code = """// AI Translation: intercept quick reply
-            // Templates are stored in German; the English versions are cached in
-            // AIBackgroundTranslationObserver.quickReplyTranslations. On send we route the
-            // cached ENGLISH text through AIOutgoingMessageQueue — same pipeline as typed
-            // text — so translation is fresh, claim checks apply, and the sent bubble shows
-            // English locally via the attached TranslationMessageAttribute. Media+caption
-            // templates are handled via the same path with a mediaReference attached inside
-            // the sendAction closure.
+            // Templates are authored in GERMAN and are sent VERBATIM — no /translate
+            // call on this path. The operator still reads English locally via the
+            // TranslationMessageAttribute attached below.
             let _ = (self.context.account.viewTracker.quickReplyMessagesViewForLocation(quickReplyId: shortcutId)
             |> take(1)
             |> deliverOnMainQueue).start(next: { [weak self] view, _, _ in
                 guard let self = self else { return }
 
-                // Claim guard — fires /claim once per shortcut send so every quick
-                // reply (text, text+media, media-only, AND the translation-disabled
-                // passthrough to sendMessageShortcut below) registers the claim on the
-                // backend. Placed BEFORE the disabled-chat fall-throughs so even those
-                // bypass paths still hit /claim. Fire-and-forget: text entries will
-                // re-check via /translate anyway.
-                if !AIBackgroundTranslationObserver.botChatIds.contains(peerId.id._internalGetInt64Value()) && peerId.id._internalGetInt64Value() != 777000 {
-                    AILogger.log("OUT-PATH [quick-reply]: peer=\\(peerId.id._internalGetInt64Value()) entries=\\(view.entries.count)")
-                    let _ = AITranslationService.shared.applyClaimGuard(chatId: peerId, context: self.context).start()
-                }
+                let aiPeerId64 = peerId.id._internalGetInt64Value()
+                AILogger.log("OUT-PATH [quick-reply]: peer=\\(aiPeerId64) entries=\\(view.entries.count)")
 
-                if !AITranslationSettings.enabled || AIBackgroundTranslationObserver.botChatIds.contains(peerId.id._internalGetInt64Value()) || (!AITranslationSettings.enabledChatIds.isEmpty && !AITranslationSettings.enabledChatIds.contains(peerId.id._internalGetInt64Value())) {
-                    self.context.engine.accountData.sendMessageShortcut(peerId: peerId, id: shortcutId)
-                    return
-                }
+                // Claim guard — BLOCKING. This path makes no /translate call, so this
+                // is the only place the claim can be enforced. applyClaimGuard()
+                // returns .allowed for bot chats / peer 777000 and .networkError
+                // (fail-open) if the backend is unreachable.
+                let _ = (AITranslationService.shared.applyClaimGuard(chatId: peerId, context: self.context)
+                |> deliverOnMainQueue).start(next: { [weak self] aiClaimResult in
+                    guard let self = self else { return }
 
-                if view.entries.isEmpty {
-                    self.context.engine.accountData.sendMessageShortcut(peerId: peerId, id: shortcutId)
-                    return
-                }
-
-                let threadId = self.chatLocation.threadId
-
-                for entry in view.entries {
-                    let msg = entry.message
-                    let storedText = msg.text
-                    let mediaRef: AnyMediaReference? = msg.media.first.flatMap { AnyMediaReference.standalone(media: $0) }
-                    let cachedEnglish = AIBackgroundTranslationObserver.quickReplyTranslations[msg.id]
-
-                    // Case: media-only template — no caption to translate, send directly.
-                    if storedText.isEmpty {
-                        AILogger.log("QR-SEND MEDIA-ONLY: msg=\\(msg.id.id) peer=\\(peerId.id._internalGetInt64Value()) hasMedia=\\(mediaRef != nil)")
-                        let _ = enqueueMessages(account: self.context.account, peerId: peerId, messages: [
-                            .message(text: "", attributes: [], inlineStickers: [:],
-                                     mediaReference: mediaRef, threadId: threadId,
-                                     replyToMessageId: nil, replyToStoryId: nil,
-                                     localGroupingKey: nil, correlationId: nil,
-                                     bubbleUpEmojiOrStickersets: [])
-                        ]).start()
-                        continue
+                    if case let .blocked(aiClaimedBy) = aiClaimResult {
+                        AILogger.log("POPUP SHOWN: quick reply blocked — target claimed by \\(aiClaimedBy)")
+                        self.present(UndoOverlayController(
+                            presentationData: self.presentationData,
+                            content: .info(title: nil, text: "This user was already claimed by someone else!", timeout: 5.0, customUndoText: nil),
+                            elevatedLayout: true,
+                            action: { _ in return false }
+                        ), in: .current)
+                        return
                     }
 
-                    // Case: text template — ALWAYS route through AIOutgoingMessageQueue to guarantee
-                    // translation. Prefer the cached English source (canonical). If the cache is
-                    // missing (background scan hasn't completed or failed), fall back to msg.text —
-                    // this handles English-stored templates correctly (the outgoing pipeline will
-                    // translate EN→DE), and for German-stored templates the AI returns German
-                    // unchanged. Direct enqueue of raw stored text is NOT safe because an
-                    // English-stored template would leak untranslated to the recipient.
-                    let sourceText = (cachedEnglish?.isEmpty == false) ? cachedEnglish! : storedText
-                    let sourceLabel = (cachedEnglish?.isEmpty == false) ? "cache" : "stored"
-                    AILogger.log("QR-SEND QUEUE: enqueue msg=\\(msg.id.id) peer=\\(peerId.id._internalGetInt64Value()) hasMedia=\\(mediaRef != nil) src=\\(sourceLabel) text='\\(String(sourceText.prefix(40)))'")
-                    AIOutgoingMessageQueue.shared.enqueue(
-                        text: sourceText,
-                        peerId: peerId,
-                        context: self.context,
-                        sendAction: { [weak self] translatedText -> Bool in
-                            guard let self = self else { return false }
-                            let attrs: [MessageAttribute] = [
-                                TranslationMessageAttribute(text: sourceText, entities: [], toLang: "en")
-                            ]
-                            let _ = enqueueMessages(account: self.context.account, peerId: peerId, messages: [
-                                .message(text: translatedText, attributes: attrs, inlineStickers: [:],
-                                         mediaReference: mediaRef, threadId: threadId,
-                                         replyToMessageId: nil, replyToStoryId: nil,
-                                         localGroupingKey: nil, correlationId: nil,
-                                         bubbleUpEmojiOrStickersets: [])
-                            ]).start()
-                            return true
-                        },
-                        restoreAction: { _ in
-                            // Quick reply has no input box to restore — no-op.
-                        },
-                        errorAction: { [weak self] message in
-                            guard let self = self else { return }
-                            AILogger.log("POPUP SHOWN: quick reply — \\(message)")
-                            self.present(UndoOverlayController(
-                                presentationData: self.presentationData,
-                                content: .info(title: nil, text: message, timeout: 5.0, customUndoText: nil),
-                                elevatedLayout: true,
-                                action: { _ in return false }
-                            ), in: .current)
+                    // Translation off for this chat, or nothing to iterate: let Telegram
+                    // send the shortcut natively. That is verbatim German too.
+                    if !AITranslationSettings.enabled
+                        || AIBackgroundTranslationObserver.botChatIds.contains(aiPeerId64)
+                        || (!AITranslationSettings.enabledChatIds.isEmpty && !AITranslationSettings.enabledChatIds.contains(aiPeerId64))
+                        || view.entries.isEmpty {
+                        AILogger.log("QR-SEND NATIVE: peer=\\(aiPeerId64) shortcut=\\(shortcutId)")
+                        self.context.engine.accountData.sendMessageShortcut(peerId: peerId, id: shortcutId)
+                        return
+                    }
+
+                    let threadId = self.chatLocation.threadId
+
+                    for entry in view.entries {
+                        let msg = entry.message
+                        let storedText = msg.text
+                        let mediaRef: AnyMediaReference? = msg.media.first.flatMap { AnyMediaReference.standalone(media: $0) }
+                        let cachedEnglish = AIBackgroundTranslationObserver.quickReplyTranslations[msg.id]
+
+                        // Carry the template's own formatting through unchanged — the text
+                        // is unchanged, so the entity ranges are still valid. Custom-emoji
+                        // entities are dropped: they reference sticker files that would have
+                        // to be supplied via inlineStickers, and a dangling reference renders
+                        // as a broken glyph.
+                        var aiAttributes: [MessageAttribute] = []
+                        if let aiEntities = msg.attributes.first(where: { $0 is TextEntitiesMessageAttribute }) as? TextEntitiesMessageAttribute {
+                            let aiKeptEntities = aiEntities.entities.filter { aiEntity in
+                                if case .CustomEmoji = aiEntity.type {
+                                    return false
+                                }
+                                return true
+                            }
+                            if !aiKeptEntities.isEmpty {
+                                aiAttributes.append(TextEntitiesMessageAttribute(entities: aiKeptEntities))
+                            }
                         }
-                    )
-                }
+                        // Local-only: makes the sent bubble and the chat-list preview render
+                        // in English. Never sent to Telegram's servers.
+                        if !storedText.isEmpty, let aiEnglish = cachedEnglish, !aiEnglish.isEmpty {
+                            aiAttributes.append(TranslationMessageAttribute(text: aiEnglish, entities: [], toLang: "en"))
+                        }
+                        let aiAttributesToSend = aiAttributes
+
+                        AILogger.log("QR-SEND VERBATIM: msg=\\(msg.id.id) peer=\\(aiPeerId64) hasMedia=\\(mediaRef != nil) hasEnglish=\\(cachedEnglish != nil) len=\\(storedText.count)")
+
+                        AIOutgoingMessageQueue.shared.enqueueReady(
+                            text: storedText,
+                            peerId: peerId,
+                            sendAction: { [weak self] aiReadyText -> Bool in
+                                guard let self = self else { return false }
+                                let _ = enqueueMessages(account: self.context.account, peerId: peerId, messages: [
+                                    .message(text: aiReadyText, attributes: aiAttributesToSend, inlineStickers: [:],
+                                             mediaReference: mediaRef, threadId: threadId,
+                                             replyToMessageId: nil, replyToStoryId: nil,
+                                             localGroupingKey: nil, correlationId: nil,
+                                             bubbleUpEmojiOrStickersets: [])
+                                ]).start()
+                                return true
+                            },
+                            restoreAction: { _ in
+                                // Quick reply has no input box to restore — no-op.
+                            },
+                            errorAction: { [weak self] message in
+                                guard let self = self else { return }
+                                AILogger.log("POPUP SHOWN: quick reply — \\(message)")
+                                self.present(UndoOverlayController(
+                                    presentationData: self.presentationData,
+                                    content: .info(title: nil, text: message, timeout: 5.0, customUndoText: nil),
+                                    elevatedLayout: true,
+                                    action: { _ in return false }
+                                ), in: .current)
+                            }
+                        )
+                    }
+                })
             })"""
 
     content = content.replace(old_code, new_code, 1)
@@ -154,7 +169,7 @@ def patch_quick_reply(filepath: str) -> None:
     with open(filepath, "w") as f:
         f.write(content)
 
-    print(f"Patched {filepath}: quick reply shortcut now routes through AIOutgoingMessageQueue")
+    print(f"Patched {filepath}: quick reply templates are sent VERBATIM (no translation)")
 
 
 if __name__ == "__main__":

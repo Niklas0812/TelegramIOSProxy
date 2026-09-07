@@ -123,6 +123,40 @@ public final class AIOutgoingMessageQueue {
         }
     }
 
+    /// Add a message that needs NO translation and is ready to send as-is.
+    ///
+    /// Used by quick-reply templates: they are authored in the recipient's language
+    /// (German) and are sent verbatim, so there is nothing to translate. They still
+    /// go through the per-peer queue so a template cannot overtake an earlier typed
+    /// message that is still waiting on its translation.
+    public func enqueueReady(
+        text: String,
+        peerId: PeerId,
+        sendAction: @escaping (String) -> Bool,
+        restoreAction: @escaping (String) -> Void,
+        errorAction: @escaping (String) -> Void
+    ) {
+        let entryId = nextId
+        nextId += 1
+
+        let entry = QueueEntry(
+            id: entryId,
+            originalText: text,
+            sendAction: sendAction,
+            restoreAction: restoreAction,
+            errorAction: errorAction
+        )
+        entry.state = .translated(text)
+
+        if peerQueues[peerId] == nil {
+            peerQueues[peerId] = []
+        }
+        peerQueues[peerId]!.append(entry)
+        AILogger.log("QUEUE: enqueued READY (no translation) entry \(entryId) peer=\(peerId.id._internalGetInt64Value()) queueSize=\(peerQueues[peerId]!.count)")
+
+        drainQueue(peerId: peerId)
+    }
+
     // MARK: - Private
 
     private func handleTranslationResult(entryId: Int, peerId: PeerId, outcome: AITranslationService.OutgoingTranslationResult) {
