@@ -41,7 +41,7 @@ NEW = '''                                // AI Translation: translate edited mes
                                 // stored exactly as typed — they are authored in German.
                                 let aiEditIsTemplate = Namespaces.Message.allQuickReply.contains(aiEditMessageId.namespace)
                                 if aiEditIsTemplate && !aiEditText.isEmpty && aiEditText != currentMessage.text {
-                                    AILogger.log("EDIT SKIP: msg=\\(aiEditMessageId.id) is a quick-reply template — stored verbatim, not translated")
+                                    AILogger.log("EDIT SKIP (quick-reply template): msg=\\(aiEditMessageId.id) — stored verbatim, not translated")
                                 }
                                 let aiEditNeedsTranslation = !aiEditText.isEmpty
                                     && aiEditText != currentMessage.text

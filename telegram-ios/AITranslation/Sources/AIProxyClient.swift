@@ -9,6 +9,10 @@ public struct AITranslateRequest: Codable {
     public let chatId: String
     public let senderAccountId: String
     public let hasTwoSidedHistory: Bool
+    /// "message" (default) or "template". For a quick-reply template the backend decides
+    /// ONCE per distinct text (cached forever server-side) whether it is German — then it
+    /// returns the original text verbatim — or English — then it translates it.
+    public let kind: String
     public let context: [AIContextMessage]
 
     enum CodingKeys: String, CodingKey {
@@ -17,15 +21,17 @@ public struct AITranslateRequest: Codable {
         case chatId = "chat_id"
         case senderAccountId = "sender_account_id"
         case hasTwoSidedHistory = "has_two_sided_history"
+        case kind
         case context
     }
 
-    public init(text: String, direction: String, chatId: String, senderAccountId: String = "", hasTwoSidedHistory: Bool = false, context: [AIContextMessage]) {
+    public init(text: String, direction: String, chatId: String, senderAccountId: String = "", hasTwoSidedHistory: Bool = false, kind: String = "message", context: [AIContextMessage]) {
         self.text = text
         self.direction = direction
         self.chatId = chatId
         self.senderAccountId = senderAccountId
         self.hasTwoSidedHistory = hasTwoSidedHistory
+        self.kind = kind
         self.context = context
     }
 }
@@ -47,6 +53,10 @@ public struct AITranslateResponse: Codable {
     public let translationFailed: Bool
     public let userClaimed: Bool
     public let claimedBy: String
+    /// kind=template only: the backend's cached language verdict, "de" or "en".
+    public let templateLang: String
+    /// false when translated_text is the ORIGINAL text passed through verbatim.
+    public let translated: Bool
 
     enum CodingKeys: String, CodingKey {
         case translatedText = "translated_text"
@@ -55,6 +65,8 @@ public struct AITranslateResponse: Codable {
         case translationFailed = "translation_failed"
         case userClaimed = "user_claimed"
         case claimedBy = "claimed_by"
+        case templateLang = "template_lang"
+        case translated
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +77,8 @@ public struct AITranslateResponse: Codable {
         translationFailed = try container.decodeIfPresent(Bool.self, forKey: .translationFailed) ?? false
         userClaimed = try container.decodeIfPresent(Bool.self, forKey: .userClaimed) ?? false
         claimedBy = try container.decodeIfPresent(String.self, forKey: .claimedBy) ?? ""
+        templateLang = try container.decodeIfPresent(String.self, forKey: .templateLang) ?? ""
+        translated = try container.decodeIfPresent(Bool.self, forKey: .translated) ?? true
     }
 }
 
@@ -184,6 +198,16 @@ public enum StrictTranslationResult {
     case success(String)       // Translated text
     case backendFailure        // translation_failed=true (backend already retried 3x)
     case iosError              // Network/decode/empty — iOS should retry once
+    case userClaimed           // Target user claimed by another account
+}
+
+/// Result of a kind=template call. The backend decided the template's language
+/// (one model call per distinct text, cached forever on the server) and returned
+/// either the ORIGINAL text (German: verbatim) or its German translation (English).
+public enum TemplateResolveResult {
+    case resolved(text: String, translated: Bool, lang: String)
+    case backendFailure        // translation_failed=true — do not send
+    case iosError              // Network/decode/empty — retry with backoff
     case userClaimed           // Target user claimed by another account
 }
 
@@ -443,6 +467,104 @@ public final class AIProxyClient {
                 } catch {
                     let bodyPreview = String(data: data.prefix(300), encoding: .utf8) ?? "(binary \(data.count)b)"
                     AILogger.log("HTTP ERR-DECODE: \(httpMs)ms \(error) status=\(httpStatus) body=\(bodyPreview)")
+                    subscriber.putNext(.iosError)
+                }
+                subscriber.putCompletion()
+            }
+
+            task.resume()
+
+            return ActionDisposable {
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: - Quick-reply template (kind=template)
+
+    /// One call per template send. The backend answers with the text to put on the
+    /// wire: the stored text itself when the template is German, its translation when
+    /// the template is English. No conversation context is sent so the same template
+    /// always resolves to the same bytes (server-side cache).
+    public func resolveTemplateDetailed(
+        text: String,
+        chatId: Int64,
+        senderAccountId: Int64 = 0,
+        hasTwoSidedHistory: Bool = false
+    ) -> Signal<TemplateResolveResult, NoError> {
+        guard let url = URL(string: "\(baseURL)/translate") else {
+            AILogger.log("TEMPLATE HTTP E0: invalid URL — baseURL='\(baseURL)'")
+            return .single(.iosError)
+        }
+
+        let request = AITranslateRequest(
+            text: text,
+            direction: "outgoing",
+            chatId: String(chatId),
+            senderAccountId: senderAccountId != 0 ? String(senderAccountId) : "",
+            hasTwoSidedHistory: hasTwoSidedHistory,
+            kind: "template",
+            context: []
+        )
+
+        return Signal { subscriber in
+            var urlRequest = URLRequest(url: url)
+            urlRequest.httpMethod = "POST"
+            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            do {
+                urlRequest.httpBody = try JSONEncoder().encode(request)
+            } catch {
+                subscriber.putNext(.iosError)
+                subscriber.putCompletion()
+                return EmptyDisposable
+            }
+
+            let textPreview = String(request.text.prefix(40))
+            let httpStart = CFAbsoluteTimeGetCurrent()
+            AILogger.log("TEMPLATE HTTP REQ-START: text='\(textPreview)' url=\(url.absoluteString)")
+            let task = self.outgoingSession.dataTask(with: urlRequest) { data, response, error in
+                let httpMs = Int((CFAbsoluteTimeGetCurrent() - httpStart) * 1000)
+                let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? -1
+
+                if let error = error {
+                    let nsErr = error as NSError
+                    AILogger.log("TEMPLATE HTTP ERR-NET: \(httpMs)ms status=\(httpStatus) domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription) text='\(textPreview)'")
+                    subscriber.putNext(.iosError)
+                    subscriber.putCompletion()
+                    return
+                }
+
+                guard let data = data else {
+                    AILogger.log("TEMPLATE HTTP ERR-NODATA: \(httpMs)ms status=\(httpStatus) text='\(textPreview)'")
+                    subscriber.putNext(.iosError)
+                    subscriber.putCompletion()
+                    return
+                }
+
+                if httpStatus != 200 {
+                    let bodyPreview = String(data: data.prefix(200), encoding: .utf8) ?? "(binary)"
+                    AILogger.log("TEMPLATE HTTP ERR-STATUS: \(httpMs)ms status=\(httpStatus) body=\(bodyPreview) text='\(textPreview)'")
+                }
+
+                do {
+                    let resp = try JSONDecoder().decode(AITranslateResponse.self, from: data)
+                    if resp.userClaimed {
+                        AILogger.log("TEMPLATE HTTP USER-CLAIMED: \(httpMs)ms target=\(request.chatId) claimed_by=\(resp.claimedBy) text='\(textPreview)'")
+                        subscriber.putNext(.userClaimed)
+                    } else if resp.translationFailed {
+                        AILogger.log("TEMPLATE HTTP BACKEND-FAIL: \(httpMs)ms translation_failed=true text='\(textPreview)'")
+                        subscriber.putNext(.backendFailure)
+                    } else if resp.translatedText.isEmpty && !request.text.isEmpty {
+                        AILogger.log("TEMPLATE HTTP EMPTY-RESULT: \(httpMs)ms translatedText='' text='\(textPreview)'")
+                        subscriber.putNext(.iosError)
+                    } else {
+                        AILogger.log("TEMPLATE HTTP OK: \(httpMs)ms status=\(httpStatus) lang=\(resp.templateLang) translated=\(resp.translated) text='\(textPreview)' -> '\(String(resp.translatedText.prefix(40)))'")
+                        subscriber.putNext(.resolved(text: resp.translatedText, translated: resp.translated, lang: resp.templateLang))
+                    }
+                } catch {
+                    let bodyPreview = String(data: data.prefix(300), encoding: .utf8) ?? "(binary \(data.count)b)"
+                    AILogger.log("TEMPLATE HTTP ERR-DECODE: \(httpMs)ms \(error) status=\(httpStatus) body=\(bodyPreview)")
                     subscriber.putNext(.iosError)
                 }
                 subscriber.putCompletion()

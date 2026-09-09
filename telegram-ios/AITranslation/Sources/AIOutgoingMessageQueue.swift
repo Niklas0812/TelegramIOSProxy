@@ -123,12 +123,74 @@ public final class AIOutgoingMessageQueue {
         }
     }
 
-    /// Add a message that needs NO translation and is ready to send as-is.
+    /// Add a quick-reply template. The BACKEND decides what goes on the wire: it
+    /// classifies the template's language once per distinct text (cached forever) and
+    /// returns the stored text itself for a German template or its German translation
+    /// for an English one. Same per-peer FIFO and failure handling as typed text: on a
+    /// backend failure the template is NOT sent and the popup is shown.
+    public func enqueueTemplate(
+        text: String,
+        peerId: PeerId,
+        context: AccountContext,
+        sendAction: @escaping (String) -> Bool,
+        restoreAction: @escaping (String) -> Void,
+        errorAction: @escaping (String) -> Void
+    ) {
+        let entryId = nextId
+        nextId += 1
+
+        let entry = QueueEntry(
+            id: entryId,
+            originalText: text,
+            sendAction: sendAction,
+            restoreAction: restoreAction,
+            errorAction: errorAction
+        )
+
+        if peerQueues[peerId] == nil {
+            peerQueues[peerId] = []
+        }
+        peerQueues[peerId]!.append(entry)
+        AILogger.log("QUEUE: enqueued TEMPLATE entry \(entryId) peer=\(peerId.id._internalGetInt64Value()) text='\(String(text.prefix(40)))' queueSize=\(peerQueues[peerId]!.count)")
+
+        let signal = AITranslationService.shared.resolveTemplateStrict(
+            text: text,
+            chatId: peerId,
+            context: context
+        )
+        |> deliverOnMainQueue
+
+        entry.translationDisposable.set(signal.start(next: { [weak self] result in
+            let outcome: AITranslationService.OutgoingTranslationResult
+            switch result {
+            case let .send(finalText, translated, lang):
+                AILogger.log("QUEUE: template entry \(entryId) backend verdict lang=\(lang) translated=\(translated)")
+                outcome = .success(finalText)
+            case .translationFailed:
+                outcome = .translationFailed
+            case .userClaimed:
+                outcome = .userClaimed
+            }
+            self?.handleTranslationResult(entryId: entryId, peerId: peerId, outcome: outcome)
+        }))
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
+            guard let self = self else { return }
+            guard let queue = self.peerQueues[peerId],
+                  let entry = queue.first(where: { $0.id == entryId }),
+                  case .translating = entry.state else { return }
+            AILogger.log("QUEUE E8: 60s TIMEOUT template entry=\(entryId) text='\(String(text.prefix(40)))'")
+            entry.translationDisposable.dispose()
+            entry.state = .failed
+            self.drainQueue(peerId: peerId)
+        }
+    }
+
+    /// Add a message that needs NO backend call and is ready to send as-is.
     ///
-    /// Used by quick-reply templates: they are authored in the recipient's language
-    /// (German) and are sent verbatim, so there is nothing to translate. They still
-    /// go through the per-peer queue so a template cannot overtake an earlier typed
-    /// message that is still waiting on its translation.
+    /// Used for media-only quick-reply templates (no text to classify or translate).
+    /// They still go through the per-peer queue so a template cannot overtake an
+    /// earlier message that is still waiting on its translation.
     public func enqueueReady(
         text: String,
         peerId: PeerId,

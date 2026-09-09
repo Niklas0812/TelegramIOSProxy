@@ -339,6 +339,123 @@ public final class AITranslationService {
         }
     }
 
+    // MARK: - Quick-reply templates (backend decides: verbatim or EN → DE)
+
+    public enum TemplateSendResult {
+        case send(String, translated: Bool, lang: String)   // Text to put on the wire
+        case translationFailed                              // Do not send — show the popup
+        case userClaimed                                    // Target user claimed by another account
+    }
+
+    /// Resolves what a quick-reply template must be sent as. The backend holds the
+    /// language verdict (one model call per distinct template text, cached forever) and
+    /// returns the stored text itself for a German template or its translation for an
+    /// English one. Same retry/backoff behaviour as `translateOutgoingStrict`.
+    public func resolveTemplateStrict(
+        text: String,
+        chatId: PeerId,
+        context: AccountContext
+    ) -> Signal<TemplateSendResult, NoError> {
+        let chatIdInt = chatId.id._internalGetInt64Value()
+        let senderAccountId = context.account.peerId.id._internalGetInt64Value()
+        let textPreview = String(text.prefix(40))
+
+        guard shouldTranslateOutgoing(chatId: chatId) else {
+            AILogger.log("TEMPLATE SKIP: outgoing translation off for chat=\(chatIdInt) — sending the stored text")
+            return .single(.send(text, translated: false, lang: "off"))
+        }
+        if proxyClient == nil {
+            updateProxyClient()
+        }
+        guard proxyClient != nil else {
+            AILogger.log("TEMPLATE E1: proxyClient nil — url='\(AITranslationSettings.proxyServerURL)'")
+            return .single(.translationFailed)
+        }
+
+        let historySignal = ConversationContextProvider.hasTwoSidedHistory(
+            chatId: chatId,
+            context: context
+        )
+
+        AILogger.log("TEMPLATE START: chat=\(chatIdInt) sender=\(senderAccountId) text='\(textPreview)'")
+
+        return historySignal
+        |> mapToSignal { [weak self] hasTwoSided -> Signal<TemplateSendResult, NoError> in
+            guard let self = self else { return .single(.translationFailed) }
+            return self.templateResolveAttempt(
+                text: text,
+                chatIdInt: chatIdInt,
+                senderAccountId: senderAccountId,
+                hasTwoSidedHistory: hasTwoSided,
+                textPreview: textPreview,
+                attemptNumber: 1,
+                maxAttempts: 3,
+                backoffSeconds: 2.0
+            )
+        }
+    }
+
+    private func templateResolveAttempt(
+        text: String,
+        chatIdInt: Int64,
+        senderAccountId: Int64,
+        hasTwoSidedHistory: Bool,
+        textPreview: String,
+        attemptNumber: Int,
+        maxAttempts: Int,
+        backoffSeconds: Double
+    ) -> Signal<TemplateSendResult, NoError> {
+        if proxyClient == nil {
+            updateProxyClient()
+        }
+        guard let client = proxyClient else {
+            AILogger.log("TEMPLATE E3: proxyClient nil on attempt \(attemptNumber)")
+            return .single(.translationFailed)
+        }
+        return client.resolveTemplateDetailed(
+            text: text,
+            chatId: chatIdInt,
+            senderAccountId: senderAccountId,
+            hasTwoSidedHistory: hasTwoSidedHistory
+        )
+        |> mapToSignal { [weak self] result -> Signal<TemplateSendResult, NoError> in
+            guard let self = self else { return .single(.translationFailed) }
+            switch result {
+            case let .resolved(finalText, translated, lang):
+                AILogger.log("TEMPLATE OK(attempt \(attemptNumber)/\(maxAttempts)): lang=\(lang) translated=\(translated) '\(textPreview)' -> '\(String(finalText.prefix(40)))'")
+                return .single(.send(finalText, translated: translated, lang: lang))
+            case .userClaimed:
+                AILogger.log("TEMPLATE CLAIMED(attempt \(attemptNumber)/\(maxAttempts)): target=\(chatIdInt)")
+                return .single(.userClaimed)
+            case .backendFailure:
+                AILogger.log("TEMPLATE E2(attempt \(attemptNumber)/\(maxAttempts)): backendFailure text='\(textPreview)'")
+                return .single(.translationFailed)
+            case .iosError:
+                if attemptNumber >= maxAttempts {
+                    AILogger.log("TEMPLATE E4: exhausted \(maxAttempts) attempts text='\(textPreview)'")
+                    return .single(.translationFailed)
+                }
+                AILogger.log("TEMPLATE: iosError attempt \(attemptNumber)/\(maxAttempts) — recreating proxy client, backing off \(backoffSeconds)s")
+                self.updateProxyClient()
+                return Signal<Void, NoError>.single(())
+                |> delay(backoffSeconds, queue: Queue.mainQueue())
+                |> mapToSignal { [weak self] _ -> Signal<TemplateSendResult, NoError> in
+                    guard let self = self else { return .single(.translationFailed) }
+                    return self.templateResolveAttempt(
+                        text: text,
+                        chatIdInt: chatIdInt,
+                        senderAccountId: senderAccountId,
+                        hasTwoSidedHistory: hasTwoSidedHistory,
+                        textPreview: textPreview,
+                        attemptNumber: attemptNumber + 1,
+                        maxAttempts: maxAttempts,
+                        backoffSeconds: backoffSeconds
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Incoming Translation (DE → EN)
 
     /// Translates incoming message text for display.
