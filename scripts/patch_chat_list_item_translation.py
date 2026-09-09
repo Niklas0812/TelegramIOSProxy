@@ -48,7 +48,7 @@ NEW = """                            // AI Translation: use the translated previ
                             if let aiTranslation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !aiTranslation.text.isEmpty {
                                 messageText = aiTranslation.text
                                 entities = []
-                            } else if let aiQuickReply = AIBackgroundTranslationObserver.quickReplyTranslations[message.id], !aiQuickReply.isEmpty {
+                            } else if let aiQuickReply = AIBackgroundTranslationObserver.quickReplyEnglish(id: message.id, text: message.text), !aiQuickReply.isEmpty {
                                 messageText = aiQuickReply
                                 entities = []
                             }

@@ -45,8 +45,9 @@ def patch_chat_list_strings(filepath: str) -> None:
                 messageText = message.text
                 if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, !translation.text.isEmpty {
                     messageText = translation.text
-                } else if let qrEnglish = AIBackgroundTranslationObserver.quickReplyTranslations[message.id], !qrEnglish.isEmpty {
+                } else if let qrEnglish = AIBackgroundTranslationObserver.quickReplyEnglish(id: message.id, text: message.text), !qrEnglish.isEmpty {
                     // Quick reply template: show the pre-translated English from our cache
+                    // (only if it was produced for the template's current text)
                     messageText = qrEnglish
                 }
                 break

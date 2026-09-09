@@ -14,6 +14,14 @@ own bubble keeps showing English; patch_edit_replay.py keeps it through the serv
 then the German edit is submitted. On failure or a claim block the message is left
 unchanged and the standard popup is shown. Text entities are dropped for translated
 edits because their ranges refer to the English text.
+
+NOT translated: edits of QUICK-REPLY TEMPLATES. The Business > Quick Replies editor
+is a ChatController too, and editing a template there ends in the very same
+`pendingUpdateMessageManager.add(...)` call (message namespace QuickReplyCloud, peer =
+the account itself). Templates are authored in German and must be stored exactly as
+typed — running them through the outgoing prompt rewrote them in its lowercase style
+and turned an English draft into German behind the operator's back. Such edits are
+now stored verbatim (logged as `EDIT SKIP`).
 """
 import sys
 
@@ -29,8 +37,15 @@ NEW = '''                                // AI Translation: translate edited mes
                                 let aiEditMessageId = editMessage.messageId
                                 let aiEditPeerId64 = aiEditMessageId.peerId.id._internalGetInt64Value()
                                 let aiEditText = text.string
+                                // Quick-reply templates (Business > Quick Replies editor) are
+                                // stored exactly as typed — they are authored in German.
+                                let aiEditIsTemplate = Namespaces.Message.allQuickReply.contains(aiEditMessageId.namespace)
+                                if aiEditIsTemplate && !aiEditText.isEmpty && aiEditText != currentMessage.text {
+                                    AILogger.log("EDIT SKIP: msg=\\(aiEditMessageId.id) is a quick-reply template — stored verbatim, not translated")
+                                }
                                 let aiEditNeedsTranslation = !aiEditText.isEmpty
                                     && aiEditText != currentMessage.text
+                                    && !aiEditIsTemplate
                                     && AITranslationSettings.enabled
                                     && AITranslationSettings.autoTranslateOutgoing
                                     && aiEditPeerId64 != 777000

@@ -116,9 +116,10 @@ public final class AIBackgroundTranslationObserver {
     /// Key: template MessageId (from Postbox).
     /// Value: English translation of the German template text.
     ///
-    /// Populated in the background by `translateQuickReplyTemplates()` and read by:
-    /// - `patch_chat_list_strings.py` (to display English in the "/" dropdown preview rows,
-    ///    which use ChatListItem → ChatListItemStrings)
+    /// Populated in the background by `translateQuickReplyTemplates()` and read — always via
+    /// `quickReplyEnglish(id:text:)`, which rejects entries made for an older text — by:
+    /// - `patch_chat_list_strings.py` / `patch_chat_list_item_translation.py` (to display
+    ///    English in the "/" dropdown preview rows, which use ChatListItem → ChatListItemStrings)
     /// - `patch_quick_reply.py` (to attach TranslationMessageAttribute to the outgoing message
     ///    so the sent message bubble renders in English locally)
     ///
@@ -127,9 +128,26 @@ public final class AIBackgroundTranslationObserver {
     /// locally-attached attributes.
     public static let quickReplyTranslations = AISyncDictionary<MessageId, String>()
 
+    /// The template text each cached English was produced for. A template that was edited
+    /// after the scan must not reuse the stale English (wrong "/" preview, wrong attribute
+    /// on the sent copy) — readers go through `quickReplyEnglish(id:text:)`.
+    private static let quickReplySourceTexts = AISyncDictionary<MessageId, String>()
+
     /// Set of shortcut IDs whose messages are currently being translated, to prevent
     /// duplicate work when the scanner runs again while a previous scan is still in flight.
     private static let quickReplyInFlight = AISyncSet<Int32>()
+
+    /// Cached English for a quick-reply template, or nil when nothing valid is cached for
+    /// THIS text (never scanned, scan failed, or the template was edited since the scan).
+    public static func quickReplyEnglish(id: MessageId, text: String) -> String? {
+        guard let english = quickReplyTranslations[id], !english.isEmpty else {
+            return nil
+        }
+        guard let source = quickReplySourceTexts[id], source == text else {
+            return nil
+        }
+        return english
+    }
 
     /// Call when an authorized account is available. Handles account switches
     /// by tearing down the old observer and creating a new one for the new account.
@@ -455,8 +473,9 @@ public final class AIBackgroundTranslationObserver {
         for entry in view.entries {
             let msg = entry.message
             guard !msg.text.isEmpty else { continue }
-            // Skip already-cached and already-in-flight messages
-            if Self.quickReplyTranslations[msg.id] != nil { continue }
+            // Skip already-cached (for this exact text) and already-in-flight messages.
+            // An entry cached for an older text of the same template is stale and re-done.
+            if Self.quickReplyEnglish(id: msg.id, text: msg.text) != nil { continue }
             guard Self.inFlightMessageIds.insertIfAbsent(msg.id) else { continue }
             toTranslate.append((msg.id, msg.text))
         }
@@ -477,7 +496,11 @@ public final class AIBackgroundTranslationObserver {
             )
             |> deliverOnMainQueue).start(next: { translatedText in
                 if let translatedText = translatedText, !translatedText.isEmpty {
+                    // Translation first, then the source it belongs to: a concurrent reader
+                    // either sees a mismatch (-> nil) or the consistent new pair, never the
+                    // new source with an old translation.
                     Self.quickReplyTranslations[msgId] = translatedText
+                    Self.quickReplySourceTexts[msgId] = text
                     AILogger.log("QR-SCAN OK: shortcut \(shortcutId) msg=\(msgId.id) '\(textPreview)' -> '\(String(translatedText.prefix(40)))'")
                 } else {
                     AILogger.log("QR-SCAN FAIL: shortcut \(shortcutId) msg=\(msgId.id) text='\(textPreview)'")
