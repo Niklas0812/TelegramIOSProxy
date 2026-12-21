@@ -33,16 +33,16 @@ def update_names(telegram):
 
 def update_icons(ios):
     catalog = ios / "DefaultAppIcon.xcassets" / "AppIconLLC.appiconset"
-    metadata = catalog / "Contents.json"
-    manifest = json.loads(metadata.read_text())
+    manifest = json.loads((catalog / "Contents.json").read_text())
     for slot in manifest["images"]:
+        # The 76pt iPad 1x slot is empty by design. Xcode rejects it for iOS 10+.
+        if "filename" not in slot:
+            continue
         width, height = slot["size"].split("x")
         pixels = float(width) * int(slot["scale"].removesuffix("x"))
         if width != height or not pixels.is_integer():
             raise ValueError(f"Unsupported icon slot: {slot}")
-        filename = slot.setdefault("filename", f"TranslateGram-{int(pixels)}.png")
-        shutil.copyfile(ICON_DIR / f"{int(pixels)}.png", catalog / filename)
-    metadata.write_text(json.dumps(manifest, indent=2) + "\n")
+        shutil.copyfile(ICON_DIR / f"{int(pixels)}.png", catalog / slot["filename"])
 
     # The original blue icon can also be explicitly selected in Appearance.
     for target in (ios / "BlueIcon.alticon").glob("*.png"):
