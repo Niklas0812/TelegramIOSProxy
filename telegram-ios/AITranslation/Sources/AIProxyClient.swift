@@ -243,6 +243,23 @@ public final class AIProxyClient {
         self.batchSession = URLSession(configuration: batchConfig)
     }
 
+    private static func translationRequest(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        // The proxy URL is editable. Send the app credential only to our HTTPS origins.
+        if url.scheme?.lowercased() == "https",
+           let host = url.host?.lowercased(),
+           host == "api.telegramtranslate.de" || host == "telegramtranslation2.duckdns.org",
+           url.port == nil || url.port == 443,
+           url.user == nil, url.password == nil,
+           url.path == "/translate" || url.path == "/translate/batch" {
+            request.setValue("Bearer __TRANSLATEGRAM_IOS_TOKEN__", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
     // MARK: - Translate
 
     public func translate(
@@ -263,9 +280,7 @@ public final class AIProxyClient {
         )
 
         return Signal { subscriber in
-            var urlRequest = URLRequest(url: url)
-            urlRequest.httpMethod = "POST"
-            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var urlRequest = Self.translationRequest(url)
 
             do {
                 urlRequest.httpBody = try JSONEncoder().encode(request)
@@ -336,9 +351,7 @@ public final class AIProxyClient {
         )
 
         return Signal { subscriber in
-            var urlRequest = URLRequest(url: url)
-            urlRequest.httpMethod = "POST"
-            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var urlRequest = Self.translationRequest(url)
 
             do {
                 urlRequest.httpBody = try JSONEncoder().encode(request)
@@ -410,9 +423,7 @@ public final class AIProxyClient {
         )
 
         return Signal { subscriber in
-            var urlRequest = URLRequest(url: url)
-            urlRequest.httpMethod = "POST"
-            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var urlRequest = Self.translationRequest(url)
 
             do {
                 urlRequest.httpBody = try JSONEncoder().encode(request)
@@ -508,9 +519,7 @@ public final class AIProxyClient {
         )
 
         return Signal { subscriber in
-            var urlRequest = URLRequest(url: url)
-            urlRequest.httpMethod = "POST"
-            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var urlRequest = Self.translationRequest(url)
 
             do {
                 urlRequest.httpBody = try JSONEncoder().encode(request)
@@ -590,9 +599,7 @@ public final class AIProxyClient {
         let request = AIBatchTranslateRequest(texts: items)
 
         return Signal { subscriber in
-            var urlRequest = URLRequest(url: url)
-            urlRequest.httpMethod = "POST"
-            urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var urlRequest = Self.translationRequest(url)
 
             do {
                 urlRequest.httpBody = try JSONEncoder().encode(request)

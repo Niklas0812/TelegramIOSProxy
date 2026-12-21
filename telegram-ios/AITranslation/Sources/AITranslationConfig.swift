@@ -64,8 +64,21 @@ public struct AITranslationSettings {
     public static var enabled: Bool
 
     // Proxy server URL
-    @AIStorage(key: "ai_translation:proxy_url", defaultValue: "https://telegramtranslation.duckdns.org")
-    public static var proxyServerURL: String
+    @AIStorage(key: "ai_translation:proxy_url", defaultValue: "https://api.telegramtranslate.de")
+    private static var storedProxyURL: String
+
+    public static var proxyServerURL: String {
+        get {
+            let stored = storedProxyURL
+            let normalized = stored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized == "https://telegramtranslation.duckdns.org" ||
+               normalized == "https://telegramtranslation.duckdns.org/" {
+                return "https://api.telegramtranslate.de"
+            }
+            return stored
+        }
+        set { storedProxyURL = newValue }
+    }
 
     // Per-chat enabled chat IDs
     @AIStorage(key: "ai_translation:enabled_chat_ids", defaultValue: [])
