@@ -77,6 +77,18 @@ jobs:
           echo "Xcode version: $(xcodebuild -version | head -1)"
           xcodebuild -showsdks | grep -i "ios\|iphoneos"
 
+      - name: Install and verify the iOS 18.2 runtime for Interface Builder
+        run: |
+          set -euo pipefail
+          # macOS 15 includes the SDK even when ibtool's matching runtime is missing.
+          if ! xcrun simctl list runtimes available | grep -F 'iOS 18.2 ('; then
+            xcodebuild -downloadPlatform iOS -buildVersion 18.2
+          fi
+          xcrun simctl list runtimes available
+          xcrun --sdk iphoneos ibtool --compile "$RUNNER_TEMP/LaunchScreen.nib" \
+            --minimum-deployment-target 13.0 --target-device iphone --target-device ipad \
+            --module Telegram telegram-ios-build/Telegram/Telegram-iOS/Base.lproj/LaunchScreen.xib
+
       - name: Write build configuration
         run: |
           API_ID="${TELEGRAM_API_ID:-12345}"
