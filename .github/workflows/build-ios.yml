@@ -248,7 +248,7 @@ jobs:
           du -sh /tmp/bazel-disk-cache || true
           echo "=== Build complete ==="
 
-      - name: Verify IPA signature and translation credential
+      - name: Verify IPA signature, branding and translation credential
         env:
           TRANSLATEGRAM_IOS_TOKEN: ${{ secrets.TRANSLATEGRAM_IOS_TOKEN }}
         run: |
@@ -259,8 +259,23 @@ jobs:
           app="$verify_dir/Payload/Telegram.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           python3 - "$app" <<'PY'
-          import os, pathlib, sys
-          framework = pathlib.Path(sys.argv[1]) / "Frameworks/TelegramUIFramework.framework/TelegramUIFramework"
+          import os, pathlib, plistlib, sys
+          app = pathlib.Path(sys.argv[1])
+          info = plistlib.loads((app / "Info.plist").read_bytes())
+          if info.get("CFBundleDisplayName") != "TranslateGram" or info.get("CFBundleName") != "TranslateGram":
+              raise SystemExit("Incorrect application name")
+          for strings in app.glob("*.lproj/InfoPlist.strings"):
+              localized = plistlib.loads(strings.read_bytes())
+              if localized.get("CFBundleDisplayName", "TranslateGram") != "TranslateGram":
+                  raise SystemExit(f"Unexpected display name in {strings}")
+          for key in ["CFBundleIcons", "CFBundleIcons~ipad"]:
+              primary = info[key]["CFBundlePrimaryIcon"]
+              if primary["CFBundleIconName"] != "AppIconLLC":
+                  raise SystemExit("Incorrect primary icon catalog")
+              for name in primary["CFBundleIconFiles"]:
+                  if not any(app.glob(name + "*.png")):
+                      raise SystemExit(f"Missing compiled icon {name}")
+          framework = app / "Frameworks/TelegramUIFramework.framework/TelegramUIFramework"
           binary = framework.read_bytes()
           if os.environ["TRANSLATEGRAM_IOS_TOKEN"].encode() not in binary or b"__TRANSLATEGRAM_IOS_TOKEN__" in binary:
               raise SystemExit("IPA is missing the configured translation credential")

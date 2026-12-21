@@ -32,6 +32,8 @@ if not found:
 
 echo "Applying modifications to ${TARGET_DIR}..."
 
+python3 "${SCRIPT_DIR}/patch_app_branding.py" "$TARGET_DIR"
+
 # 1. Add AITranslation dependency to TelegramUI/BUILD
 echo "  [1/17] Adding AITranslation to TelegramUI/BUILD deps..."
 BUILD_FILE="${TARGET_DIR}/submodules/TelegramUI/BUILD"
